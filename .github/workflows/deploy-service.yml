@@ -1,0 +1,148 @@
+name: Deploy service
+
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: VM / service name
+        required: true
+        default: hello-service
+      instance_type:
+        description: Cozystack instance type
+        required: true
+        default: u1.small
+      disk_size:
+        description: Root disk size
+        required: true
+        default: 20Gi
+      base_disk:
+        description: Existing ServerKing golden VMDisk
+        required: true
+        default: nixos-26-05-v1
+      external_ports:
+        description: Comma-separated public TCP ports
+        required: true
+        default: "22,80"
+      health_port:
+        description: Public TCP port to verify after deployment; use 0 to skip
+        required: true
+        default: "80"
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      SERVERKING_NAMESPACE: ${{ vars.SERVERKING_NAMESPACE || 'tenant-u665' }}
+      SERVERKING_STORAGE_CLASS: ${{ vars.SERVERKING_STORAGE_CLASS || 'replicated2' }}
+      SERVERKING_API_SERVER: ${{ vars.SERVERKING_API_SERVER || 'https://177.29.240.30:6443' }}
+      EXTERNAL_PORTS: ${{ inputs.external_ports }}
+      DISK_SOURCE_MODE: auto
+      WAIT_TIMEOUT: 20m
+      SSH_PUBLIC_KEYS: |
+        ${{ vars.SERVERKING_SSH_PUBLIC_KEY }}
+        ${{ vars.SERVER_SSH_PUBLIC_KEY }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v4
+
+      - name: Create ServerKing kubeconfig
+        env:
+          SERVERKING_TOKEN: ${{ secrets.SERVERKING_TOKEN }}
+          SERVERKING_CA_B64: ${{ secrets.SERVERKING_CA_B64 }}
+        run: |
+          set -euo pipefail
+          KUBECONFIG_PATH="$(./scripts/write-ci-kubeconfig "$RUNNER_TEMP/serverking-kubeconfig")"
+          echo "KUBECONFIG=$KUBECONFIG_PATH" >> "$GITHUB_ENV"
+
+      - name: Verify tenant API access
+        run: ./scripts/serverking-auth-check
+
+      - name: Provision or reuse VM
+        run: |
+          ./scripts/provision-vm             "${{ inputs.name }}"             "${{ inputs.instance_type }}"             "${{ inputs.disk_size }}"             "${{ inputs.base_disk }}"
+
+      - name: Resolve public IP
+        id: network
+        env:
+          VM_NAME: ${{ inputs.name }}
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 120); do
+            PUBLIC_IP="$(kubectl get "service/vm-instance-$VM_NAME"               -n "$SERVERKING_NAMESPACE"               -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)"
+            if [ -n "$PUBLIC_IP" ]; then
+              echo "public_ip=$PUBLIC_IP" >> "$GITHUB_OUTPUT"
+              echo "Public IP: $PUBLIC_IP"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "LoadBalancer IP was not assigned in time." >&2
+          exit 1
+
+      - name: Prepare deployment SSH key
+        env:
+          PRIVATE_KEY: ${{ secrets.SERVER_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$PRIVATE_KEY"
+          umask 077
+          printf '%s\n' "$PRIVATE_KEY" > "$RUNNER_TEMP/server-deploy-key"
+          echo "SSH_IDENTITY_FILE=$RUNNER_TEMP/server-deploy-key" >> "$GITHUB_ENV"
+
+      - name: Wait for SSH
+        env:
+          PUBLIC_IP: ${{ steps.network.outputs.public_ip }}
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 120); do
+            if ssh               -i "$SSH_IDENTITY_FILE"               -o BatchMode=yes               -o ConnectTimeout=5               -o StrictHostKeyChecking=accept-new               -o 'ProxyCommand=nc %h %p'               "root@$PUBLIC_IP" true 2>/dev/null; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "SSH did not become ready in time." >&2
+          exit 1
+
+      - name: Deploy repository NixOS service
+        env:
+          PUBLIC_IP: ${{ steps.network.outputs.public_ip }}
+          DEPLOY_SHA: ${{ github.sha }}
+        run: |
+          ./scripts/deploy-service             "$PUBLIC_IP"             "${{ inputs.name }}"             "${{ inputs.external_ports }}"
+
+      - name: Verify public service port
+        if: inputs.health_port != '0'
+        env:
+          PUBLIC_IP: ${{ steps.network.outputs.public_ip }}
+          HEALTH_PORT: ${{ inputs.health_port }}
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 60); do
+            if nc -z -w 3 "$PUBLIC_IP" "$HEALTH_PORT"; then
+              echo "TCP/$HEALTH_PORT is reachable."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "TCP/$HEALTH_PORT did not become reachable." >&2
+          exit 1
+
+      - name: Summary
+        env:
+          PUBLIC_IP: ${{ steps.network.outputs.public_ip }}
+          VM_NAME: ${{ inputs.name }}
+          PORTS: ${{ inputs.external_ports }}
+        run: |
+          {
+            echo "## ServerKing deployment"
+            echo
+            printf -- "- VM: \`%s\`\n" "$VM_NAME"
+            printf -- "- Public IP: \`%s\`\n" "$PUBLIC_IP"
+            printf -- "- TCP ports: \`%s\`\n" "$PORTS"
+            printf -- "- Release: \`%s\`\n" "$GITHUB_SHA"
+          } >> "$GITHUB_STEP_SUMMARY"

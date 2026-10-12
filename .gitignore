@@ -1,0 +1,8 @@
+result
+result-*
+instance.nix
+*.qcow2
+*.img
+.env
+.DS_Store
+.serverking/

@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VM_NAME="${1:?usage: publish-http <vm-name> <backend-port> [endpoint-name]}"
+BACKEND_PORT="${2:?usage: publish-http <vm-name> <backend-port> [endpoint-name]}"
+ENDPOINT_NAME="${3:-$VM_NAME}"
+
+NAMESPACE="${SERVERKING_NAMESPACE:-tenant-u665}"
+STORAGE_CLASS="${SERVERKING_STORAGE_CLASS:-replicated2}"
+WAIT_TIMEOUT="${WAIT_TIMEOUT:-20m}"
+SERVICE="vm-instance-$VM_NAME"
+
+[[ "$VM_NAME" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || {
+  echo "Invalid VM name: $VM_NAME" >&2
+  exit 2
+}
+[[ "$ENDPOINT_NAME" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || {
+  echo "Invalid endpoint name: $ENDPOINT_NAME" >&2
+  exit 2
+}
+if ! [[ "$BACKEND_PORT" =~ ^[0-9]+$ ]]; then
+  echo "Invalid backend port: $BACKEND_PORT" >&2
+  exit 2
+fi
+if (( BACKEND_PORT < 1 || BACKEND_PORT > 65535 )); then
+  echo "Invalid backend port: $BACKEND_PORT" >&2
+  exit 2
+fi
+
+if ! kubectl auth can-i create httpcaches.apps.cozystack.io -n "$NAMESPACE" | grep -qx yes; then
+  echo "The ServerKing credential cannot create HTTPCache resources in $NAMESPACE." >&2
+  exit 1
+fi
+
+CLUSTER_IP="$(kubectl get "service/$SERVICE" -n "$NAMESPACE" -o jsonpath='{.spec.clusterIP}')"
+[[ -n "$CLUSTER_IP" && "$CLUSTER_IP" != "None" ]] || {
+  echo "Service $SERVICE has no ClusterIP." >&2
+  exit 1
+}
+
+HOSTNAME="$ENDPOINT_NAME.eu-host.serverking.cloud"
+TMP="$(mktemp)"
+trap 'rm -f "$TMP"' EXIT
+
+cat > "$TMP" <<EOF
+apiVersion: apps.cozystack.io/v1alpha1
+kind: HTTPCache
+metadata:
+  name: $ENDPOINT_NAME
+  namespace: $NAMESPACE
+spec:
+  size: 1Gi
+  storageClass: $STORAGE_CLASS
+  external: true
+  endpoints:
+    - "$CLUSTER_IP:$BACKEND_PORT"
+  haproxy:
+    replicas: 1
+    resourcesPreset: t1.nano
+  nginx:
+    replicas: 1
+    resourcesPreset: t1.nano
+EOF
+
+kubectl apply --dry-run=server -f "$TMP"
+
+if kubectl get "httpcache.apps.cozystack.io/$ENDPOINT_NAME" -n "$NAMESPACE" >/dev/null 2>&1; then
+  kubectl apply -f "$TMP"
+else
+  kubectl create -f "$TMP"
+fi
+
+kubectl wait --for=condition=Ready   "httpcache.apps.cozystack.io/$ENDPOINT_NAME"   -n "$NAMESPACE"   --timeout="$WAIT_TIMEOUT"
+
+echo "Managed HTTPS endpoint: https://$HOSTNAME/"
+printf '%s\n' "$HOSTNAME"

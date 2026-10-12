@@ -1,0 +1,344 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat >&2 <<'EOF'
+Usage:
+  provision-vm <name> [instance-type] [disk-size] [base-disk]
+
+Environment:
+  SERVERKING_NAMESPACE       default: tenant-u665
+  SERVERKING_STORAGE_CLASS   default: replicated2
+  EXTERNAL_PORTS             comma-separated TCP ports, default: 22,80
+  SSH_PUBLIC_KEYS            one or more public keys, one per line
+  SSH_PUBLIC_KEY_FILE        fallback public-key file
+  WAIT_TIMEOUT               Kubernetes wait timeout, default: 20m
+  DISK_SOURCE_MODE           auto | clone | http, default: auto
+  BASE_IMAGE_URL             optional HTTP image override
+  CLOUD_INIT_FILE            optional cloud-init/user-data file
+EOF
+  exit 2
+}
+
+[[ $# -ge 1 && $# -le 4 ]] || usage
+
+VM_NAME="$1"
+INSTANCE_TYPE="${2:-u1.small}"
+DISK_SIZE="${3:-20Gi}"
+BASE_DISK="${4:-nixos-26-05-v1}"
+ROOT_DISK="${VM_NAME}-root"
+
+NAMESPACE="${SERVERKING_NAMESPACE:-tenant-u665}"
+STORAGE_CLASS="${SERVERKING_STORAGE_CLASS:-replicated2}"
+EXTERNAL_PORTS="${EXTERNAL_PORTS:-22,80}"
+WAIT_TIMEOUT="${WAIT_TIMEOUT:-20m}"
+DISK_SOURCE_MODE="${DISK_SOURCE_MODE:-auto}"
+SSH_PUBLIC_KEY_FILE="${SSH_PUBLIC_KEY_FILE:-}"
+
+[[ "$VM_NAME" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || {
+  echo "Invalid VM name: $VM_NAME" >&2
+  exit 2
+}
+
+case "$DISK_SOURCE_MODE" in
+  auto|clone|http) ;;
+  *)
+    echo "Unsupported DISK_SOURCE_MODE: $DISK_SOURCE_MODE" >&2
+    exit 2
+    ;;
+esac
+
+python3 - "$EXTERNAL_PORTS" <<'PY'
+import sys
+for raw in sys.argv[1].split(","):
+    raw = raw.strip()
+    if not raw:
+        continue
+    port = int(raw)
+    if not 1 <= port <= 65535:
+        raise SystemExit(f"Invalid TCP port: {port}")
+PY
+
+if [[ -z "${SSH_PUBLIC_KEYS:-}" && -n "$SSH_PUBLIC_KEY_FILE" && -f "$SSH_PUBLIC_KEY_FILE" ]]; then
+  SSH_PUBLIC_KEYS="$(cat "$SSH_PUBLIC_KEY_FILE")"
+fi
+
+if [[ -z "${SSH_PUBLIC_KEYS:-}" ]]; then
+  echo "SSH_PUBLIC_KEYS is required (or provide SSH_PUBLIC_KEY_FILE)." >&2
+  exit 2
+fi
+
+BASE_JSON="$(kubectl get "vmdisk.apps.cozystack.io/$BASE_DISK" -n "$NAMESPACE" -o json)"
+BASE_HTTP_URL="$(printf '%s' "$BASE_JSON" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+print(d.get("spec",{}).get("source",{}).get("http",{}).get("url",""))
+')"
+BASE_IMAGE_URL="${BASE_IMAGE_URL:-$BASE_HTTP_URL}"
+
+if [[ "$DISK_SOURCE_MODE" == "auto" ]]; then
+  if [[ -n "$BASE_IMAGE_URL" ]]; then
+    EFFECTIVE_DISK_SOURCE="http"
+  else
+    EFFECTIVE_DISK_SOURCE="clone"
+  fi
+else
+  EFFECTIVE_DISK_SOURCE="$DISK_SOURCE_MODE"
+fi
+
+if [[ "$EFFECTIVE_DISK_SOURCE" == "http" && -z "$BASE_IMAGE_URL" ]]; then
+  echo "HTTP disk source requested, but no BASE_IMAGE_URL is available." >&2
+  exit 1
+fi
+
+echo "Disk source mode: $EFFECTIVE_DISK_SOURCE"
+
+CLOUD_INIT_TMP="$(mktemp)"
+trap 'rm -f "$CLOUD_INIT_TMP"' EXIT
+
+if [[ -n "${CLOUD_INIT_FILE:-}" ]]; then
+  cp "$CLOUD_INIT_FILE" "$CLOUD_INIT_TMP"
+else
+  cat > "$CLOUD_INIT_TMP" <<EOF
+#cloud-config
+hostname: $VM_NAME
+manage_etc_hosts: true
+EOF
+fi
+
+if kubectl get "vmdisk.apps.cozystack.io/$ROOT_DISK" -n "$NAMESPACE" >/dev/null 2>&1; then
+  export ROOT_DISK DISK_SIZE STORAGE_CLASS EFFECTIVE_DISK_SOURCE BASE_DISK BASE_IMAGE_URL NAMESPACE
+  EXISTING_DISK_JSON="$(mktemp)"
+  kubectl get "vmdisk.apps.cozystack.io/$ROOT_DISK" -n "$NAMESPACE" -o json > "$EXISTING_DISK_JSON"
+  python3 - "$EXISTING_DISK_JSON" <<'PY'
+import json
+import os
+import sys
+
+with open(sys.argv[1]) as f:
+    d = json.load(f)
+
+spec = d.get("spec", {})
+errors = []
+
+if spec.get("storage") != os.environ["DISK_SIZE"]:
+    errors.append(f"storage={spec.get('storage')!r}")
+if spec.get("storageClass") != os.environ["STORAGE_CLASS"]:
+    errors.append(f"storageClass={spec.get('storageClass')!r}")
+
+source = spec.get("source", {})
+if os.environ["EFFECTIVE_DISK_SOURCE"] == "http":
+    got = source.get("http", {}).get("url")
+    if got != os.environ["BASE_IMAGE_URL"]:
+        errors.append(f"http.url={got!r}")
+else:
+    got = source.get("disk", {}).get("name")
+    if got != os.environ["BASE_DISK"]:
+        errors.append(f"disk.name={got!r}")
+
+if errors:
+    print("Existing root disk has a different specification: " + ", ".join(errors), file=sys.stderr)
+    raise SystemExit(1)
+PY
+  rm -f "$EXISTING_DISK_JSON"
+  echo "Root disk $ROOT_DISK already exists with the requested specification."
+else
+  export ROOT_DISK BASE_DISK BASE_IMAGE_URL DISK_SIZE STORAGE_CLASS NAMESPACE EFFECTIVE_DISK_SOURCE
+  python3 - <<'PY' | kubectl create -f -
+import json
+import os
+import sys
+
+if os.environ["EFFECTIVE_DISK_SOURCE"] == "http":
+    source = {"http": {"url": os.environ["BASE_IMAGE_URL"]}}
+else:
+    source = {"disk": {"name": os.environ["BASE_DISK"]}}
+
+json.dump(
+    {
+        "apiVersion": "apps.cozystack.io/v1alpha1",
+        "kind": "VMDisk",
+        "metadata": {
+            "name": os.environ["ROOT_DISK"],
+            "namespace": os.environ["NAMESPACE"],
+        },
+        "spec": {
+            "optical": False,
+            "source": source,
+            "storage": os.environ["DISK_SIZE"],
+            "storageClass": os.environ["STORAGE_CLASS"],
+        },
+    },
+    sys.stdout,
+)
+PY
+fi
+
+echo "Waiting for VMDisk/$ROOT_DISK..."
+kubectl wait --for=condition=Ready   "vmdisk.apps.cozystack.io/$ROOT_DISK"   -n "$NAMESPACE"   --timeout="$WAIT_TIMEOUT"
+
+if kubectl get "vminstance.apps.cozystack.io/$VM_NAME" -n "$NAMESPACE" >/dev/null 2>&1; then
+  export VM_NAME ROOT_DISK INSTANCE_TYPE EXTERNAL_PORTS NAMESPACE
+  EXISTING_VM_JSON="$(mktemp)"
+  kubectl get "vminstance.apps.cozystack.io/$VM_NAME" -n "$NAMESPACE" -o json > "$EXISTING_VM_JSON"
+  python3 - "$EXISTING_VM_JSON" <<'PY'
+import json
+import os
+import sys
+
+with open(sys.argv[1]) as f:
+    d = json.load(f)
+
+spec = d.get("spec", {})
+errors = []
+
+disks = spec.get("disks", [])
+attached = disks[0].get("name") if disks else None
+if attached != os.environ["ROOT_DISK"]:
+    errors.append(f"root disk={attached!r}")
+if spec.get("instanceType") != os.environ["INSTANCE_TYPE"]:
+    errors.append(f"instanceType={spec.get('instanceType')!r}")
+
+wanted_ports = sorted({int(x.strip()) for x in os.environ["EXTERNAL_PORTS"].split(",") if x.strip()})
+got_ports = sorted(spec.get("externalPorts", []))
+if got_ports != wanted_ports:
+    errors.append(f"externalPorts={got_ports!r}")
+
+if errors:
+    print("Existing VMInstance has a different specification: " + ", ".join(errors), file=sys.stderr)
+    raise SystemExit(1)
+PY
+  rm -f "$EXISTING_VM_JSON"
+  echo "VMInstance $VM_NAME already exists with the requested infrastructure specification."
+else
+  export VM_NAME ROOT_DISK INSTANCE_TYPE NAMESPACE SSH_PUBLIC_KEYS EXTERNAL_PORTS CLOUD_INIT_TMP
+  python3 - <<'PY' | kubectl create -f -
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+ports = []
+for value in os.environ["EXTERNAL_PORTS"].split(","):
+    value = value.strip()
+    if not value:
+        continue
+    port = int(value)
+    if not 1 <= port <= 65535:
+        raise SystemExit(f"Invalid TCP port: {port}")
+    ports.append(port)
+
+keys = []
+for line in os.environ["SSH_PUBLIC_KEYS"].splitlines():
+    line = line.strip()
+    if line and line not in keys:
+        keys.append(line)
+
+if not keys:
+    raise SystemExit("No SSH public keys were provided")
+
+name = os.environ["VM_NAME"]
+cloud_init = Path(os.environ["CLOUD_INIT_TMP"]).read_text()
+
+json.dump(
+    {
+        "apiVersion": "apps.cozystack.io/v1alpha1",
+        "kind": "VMInstance",
+        "metadata": {
+            "name": name,
+            "namespace": os.environ["NAMESPACE"],
+        },
+        "spec": {
+            "instanceProfile": "linux.efi",
+            "instanceType": os.environ["INSTANCE_TYPE"],
+            "disks": [{"name": os.environ["ROOT_DISK"]}],
+            "runStrategy": "Always",
+            "external": True,
+            "externalMethod": "PortList",
+            "externalPorts": sorted(set(ports)),
+            "externalAllowICMP": True,
+            "sshKeys": keys,
+            "cloudInit": cloud_init,
+            "cloudInitSeed": f"{name}-{int(time.time())}",
+            "networks": [],
+            "subnets": [],
+            "gpus": [],
+            "resources": {},
+            "cpuModel": "",
+        },
+    },
+    sys.stdout,
+)
+PY
+fi
+
+echo "Waiting for VMInstance/$VM_NAME..."
+kubectl wait --for=condition=Ready   "vminstance.apps.cozystack.io/$VM_NAME"   -n "$NAMESPACE"   --timeout="$WAIT_TIMEOUT"
+
+KUBEVIRT_VM="vm-instance-$VM_NAME"
+echo "Waiting for actual KubeVirt guest: $KUBEVIRT_VM..."
+for _ in $(seq 1 60); do
+  if kubectl get "virtualmachine.kubevirt.io/$KUBEVIRT_VM" -n "$NAMESPACE" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 2
+done
+
+kubectl wait --for=condition=Ready   "virtualmachine.kubevirt.io/$KUBEVIRT_VM"   -n "$NAMESPACE"   --timeout="$WAIT_TIMEOUT"
+
+PRINTABLE_STATUS="$(kubectl get "virtualmachine.kubevirt.io/$KUBEVIRT_VM" -n "$NAMESPACE" -o jsonpath='{.status.printableStatus}')"
+if [[ "$PRINTABLE_STATUS" != "Running" ]]; then
+  echo "KubeVirt VM is not Running: $PRINTABLE_STATUS" >&2
+  exit 1
+fi
+
+echo
+echo "Provisioning result:"
+kubectl get "vminstance.apps.cozystack.io/$VM_NAME"   -n "$NAMESPACE"   -o custom-columns='NAME:.metadata.name,TYPE:.spec.instanceType,PROFILE:.spec.instanceProfile,READY:.status.conditions[?(@.type=="Ready")].status'
+
+echo "KubeVirt status: $PRINTABLE_STATUS"
+echo "Disk source: $EFFECTIVE_DISK_SOURCE"
+
+echo
+echo "Network services:"
+SERVICES_JSON="$(mktemp)"
+kubectl get services -n "$NAMESPACE" -o json > "$SERVICES_JSON"
+VM_NAME="$VM_NAME" python3 - "$SERVICES_JSON" <<'PY'
+import json
+import os
+import sys
+
+with open(sys.argv[1]) as f:
+    data = json.load(f)
+
+name = os.environ["VM_NAME"]
+items = [
+    item
+    for item in data.get("items", [])
+    if item.get("metadata", {}).get("name") == "vm-instance-" + name
+    or name in item.get("metadata", {}).get("name", "")
+]
+
+if not items:
+    print("No matching Service found yet.")
+    raise SystemExit(0)
+
+for service in items:
+    metadata = service.get("metadata", {})
+    spec = service.get("spec", {})
+    status = service.get("status", {})
+    ingress = status.get("loadBalancer", {}).get("ingress", [])
+    addresses = [
+        entry.get("ip") or entry.get("hostname")
+        for entry in ingress
+        if entry.get("ip") or entry.get("hostname")
+    ]
+    addresses += spec.get("externalIPs", [])
+    ports = [str(entry.get("port")) for entry in spec.get("ports", [])]
+    service_name = metadata.get("name")
+    address_text = ",".join(addresses) or "pending"
+    ports_text = ",".join(ports) or "-"
+    print(f"{service_name}: address={address_text} ports={ports_text}")
+PY
+rm -f "$SERVICES_JSON"

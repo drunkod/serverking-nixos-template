@@ -1,0 +1,31 @@
+name: Validate template
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Evaluate NixOS configurations
+        run: |
+          nix flake check --no-build
+          nix eval --raw .#nixosConfigurations.server.config.system.build.toplevel.drvPath
+          nix eval --raw .#packages.x86_64-linux.serverking-image.drvPath
+
+      - name: Shell and workflow lint
+        run: |
+          nix shell nixpkgs#shellcheck nixpkgs#actionlint --command sh -c '
+            shellcheck scripts/*
+            actionlint
+          '

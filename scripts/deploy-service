@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat >&2 <<'EOF'
+Usage:
+  deploy-service <public-ip-or-hostname> <vm-name> <tcp-ports>
+
+Environment:
+  SSH_IDENTITY_FILE   required path to CI deployment private key
+  DEPLOY_SHA          release identifier, defaults to git HEAD
+  SSH_USER            default: root
+EOF
+  exit 2
+}
+
+[[ $# -eq 3 ]] || usage
+
+TARGET="$1"
+VM_NAME="$2"
+TCP_PORTS="$3"
+
+: "${SSH_IDENTITY_FILE:?SSH_IDENTITY_FILE is required}"
+
+SSH_USER="${SSH_USER:-root}"
+DEPLOY_SHA="${DEPLOY_SHA:-$(git rev-parse HEAD)}"
+RELEASE_ROOT="/opt/serverking-service/releases"
+RELEASE_DIR="$RELEASE_ROOT/$DEPLOY_SHA"
+CURRENT_LINK="/opt/serverking-service/current"
+
+[[ "$VM_NAME" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || {
+  echo "Invalid VM name: $VM_NAME" >&2
+  exit 2
+}
+[[ "$DEPLOY_SHA" =~ ^[A-Za-z0-9._-]+$ ]] || {
+  echo "Invalid DEPLOY_SHA: $DEPLOY_SHA" >&2
+  exit 2
+}
+
+PORTS_NIX="$(python3 - "$TCP_PORTS" <<'PY'
+import sys
+ports = []
+for raw in sys.argv[1].split(","):
+    raw = raw.strip()
+    if not raw:
+        continue
+    port = int(raw)
+    if not 1 <= port <= 65535:
+        raise SystemExit(f"Invalid TCP port: {port}")
+    if port not in ports:
+        ports.append(port)
+print(" ".join(str(x) for x in ports))
+PY
+)"
+
+if [[ -e instance.nix ]]; then
+  echo "instance.nix already exists. Remove it before running deploy-service." >&2
+  exit 1
+fi
+
+trap 'rm -f instance.nix' EXIT
+
+cat > instance.nix <<EOF
+{ lib, ... }:
+{
+  networking.hostName = lib.mkForce "$VM_NAME";
+  networking.firewall.allowedTCPPorts = [ $PORTS_NIX ];
+}
+EOF
+
+SSH_OPTS=(
+  -i "$SSH_IDENTITY_FILE"
+  -o BatchMode=yes
+  -o ConnectTimeout=10
+  -o StrictHostKeyChecking=accept-new
+  -o "ProxyCommand=nc %h %p"
+  -o ServerAliveInterval=15
+  -o ServerAliveCountMax=4
+)
+
+REMOTE="$SSH_USER@$TARGET"
+
+echo "Uploading repository snapshot $DEPLOY_SHA..."
+# RELEASE_DIR is restricted above to a safe deployment identifier.
+# shellcheck disable=SC2029
+ssh "${SSH_OPTS[@]}" "$REMOTE" "mkdir -p '$RELEASE_DIR'"
+
+# RELEASE_DIR is restricted above to a safe deployment identifier.
+# shellcheck disable=SC2029
+tar   --exclude=.git   --exclude=.serverking   --exclude=result   --exclude='result-*'   -czf - . |
+  ssh "${SSH_OPTS[@]}" "$REMOTE" "tar -xzf - -C '$RELEASE_DIR'"
+
+echo "Evaluating and switching NixOS configuration..."
+ssh "${SSH_OPTS[@]}" "$REMOTE" bash -s -- "$RELEASE_DIR" "$CURRENT_LINK" "$DEPLOY_SHA" <<'REMOTE_SCRIPT'
+set -euo pipefail
+
+RELEASE_DIR="$1"
+CURRENT_LINK="$2"
+DEPLOY_SHA="$3"
+
+cd "$RELEASE_DIR"
+
+nix eval --raw .#nixosConfigurations.server.config.system.build.toplevel.drvPath >/dev/null
+nixos-rebuild switch --flake "path:$RELEASE_DIR#server"
+
+mkdir -p "$(dirname "$CURRENT_LINK")"
+ln -sfn "$RELEASE_DIR" "$CURRENT_LINK"
+
+cat > /etc/serverking-service-deployment <<EOF
+release=$DEPLOY_SHA
+release_dir=$RELEASE_DIR
+deployed_at=$(date -u +%FT%TZ)
+EOF
+
+# Keep the five most recent deployment snapshots.
+mapfile -t OLD_RELEASES < <(ls -1dt /opt/serverking-service/releases/* 2>/dev/null | tail -n +6 || true)
+if (( ${#OLD_RELEASES[@]} > 0 )); then
+  rm -rf -- "${OLD_RELEASES[@]}"
+fi
+
+echo "NixOS deployment switched successfully."
+REMOTE_SCRIPT
+
+echo "Deployment complete: $VM_NAME at $TARGET"

@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO="${1:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}"
+NAMESPACE="${SERVERKING_NAMESPACE:-tenant-u665}"
+STORAGE_CLASS="${SERVERKING_STORAGE_CLASS:-replicated2}"
+BASE_DISK="${SERVERKING_BASE_DISK:-nixos-26-05-v1}"
+API_SERVER="${SERVERKING_API_SERVER:-https://177.29.240.30:6443}"
+
+KEY_ROOT="${XDG_CONFIG_HOME:-$HOME/.config}/serverking-nixos-template/keys"
+KEY_NAME="${REPO//\//_}"
+KEY_PATH="$KEY_ROOT/$KEY_NAME"
+
+mkdir -p "$KEY_ROOT"
+chmod 700 "$KEY_ROOT"
+
+if [[ ! -f "$KEY_PATH" ]]; then
+  ssh-keygen -q -t ed25519 -N "" -C "github-actions@$REPO" -f "$KEY_PATH"
+  chmod 600 "$KEY_PATH"
+fi
+
+echo "Configuring GitHub repository variables for $REPO..."
+gh variable set SERVERKING_NAMESPACE --repo "$REPO" --body "$NAMESPACE"
+gh variable set SERVERKING_STORAGE_CLASS --repo "$REPO" --body "$STORAGE_CLASS"
+gh variable set SERVERKING_BASE_DISK --repo "$REPO" --body "$BASE_DISK"
+gh variable set SERVERKING_API_SERVER --repo "$REPO" --body "$API_SERVER"
+gh variable set SERVER_SSH_PUBLIC_KEY --repo "$REPO" --body "$(cat "$KEY_PATH.pub")"
+
+if [[ -f "$HOME/.ssh/id_ed25519_nixos_minimal.pub" ]]; then
+  gh variable set SERVERKING_SSH_PUBLIC_KEY     --repo "$REPO"     --body "$(cat "$HOME/.ssh/id_ed25519_nixos_minimal.pub")"
+fi
+
+echo "Storing the per-repository CI SSH private key..."
+gh secret set SERVER_SSH_PRIVATE_KEY --repo "$REPO" < "$KEY_PATH"
+
+echo
+echo "Repository SSH deployment key configured."
+echo "Private key remains locally at: $KEY_PATH"
+echo
+
+missing=0
+for secret in SERVERKING_TOKEN SERVERKING_CA_B64; do
+  if gh secret list --repo "$REPO" --json name -q '.[].name' | grep -qx "$secret"; then
+    echo "✓ $secret is present"
+  else
+    echo "! $secret is missing"
+    missing=1
+  fi
+done
+
+if (( missing )); then
+  cat <<'EOF'
+
+The ServerKing tenant credential is intentionally not copied automatically
+between repositories. Add the two missing GitHub Actions secrets:
+
+  gh secret set SERVERKING_TOKEN
+  gh secret set SERVERKING_CA_B64
+
+Then run the "Check ServerKing API" workflow.
+EOF
+fi

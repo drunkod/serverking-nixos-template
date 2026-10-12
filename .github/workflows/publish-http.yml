@@ -1,0 +1,72 @@
+name: Publish managed HTTPS endpoint
+
+on:
+  workflow_dispatch:
+    inputs:
+      vm_name:
+        description: Existing VM name
+        required: true
+      backend_port:
+        description: TCP port on the VM Service to publish
+        required: true
+        default: "80"
+      endpoint_name:
+        description: Public endpoint name; blank means VM name
+        required: false
+        default: ""
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SERVERKING_NAMESPACE: ${{ vars.SERVERKING_NAMESPACE || 'tenant-u665' }}
+      SERVERKING_STORAGE_CLASS: ${{ vars.SERVERKING_STORAGE_CLASS || 'replicated2' }}
+      SERVERKING_API_SERVER: ${{ vars.SERVERKING_API_SERVER || 'https://177.29.240.30:6443' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v4
+
+      - name: Create ServerKing kubeconfig
+        env:
+          SERVERKING_TOKEN: ${{ secrets.SERVERKING_TOKEN }}
+          SERVERKING_CA_B64: ${{ secrets.SERVERKING_CA_B64 }}
+        run: |
+          set -euo pipefail
+          KUBECONFIG_PATH="$(./scripts/write-ci-kubeconfig "$RUNNER_TEMP/serverking-kubeconfig")"
+          echo "KUBECONFIG=$KUBECONFIG_PATH" >> "$GITHUB_ENV"
+
+      - name: Publish backend through Cozystack HTTPCache
+        id: publish
+        env:
+          VM_NAME: ${{ inputs.vm_name }}
+          BACKEND_PORT: ${{ inputs.backend_port }}
+          ENDPOINT_NAME: ${{ inputs.endpoint_name }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ENDPOINT_NAME" ]; then
+            HOSTNAME="$(./scripts/publish-http "$VM_NAME" "$BACKEND_PORT" "$ENDPOINT_NAME" | tail -n1)"
+          else
+            HOSTNAME="$(./scripts/publish-http "$VM_NAME" "$BACKEND_PORT" | tail -n1)"
+          fi
+          echo "hostname=$HOSTNAME" >> "$GITHUB_OUTPUT"
+
+      - name: Verify HTTPS
+        env:
+          HOSTNAME: ${{ steps.publish.outputs.hostname }}
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 120); do
+            code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "https://$HOSTNAME/" 2>/dev/null || true)"
+            if [ "$code" != "000" ] && [ -n "$code" ]; then
+              echo "HTTPS status: $code"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "HTTPS endpoint did not become reachable in time." >&2
+          exit 1

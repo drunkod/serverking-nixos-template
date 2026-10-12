@@ -1,0 +1,7 @@
+{ lib, ... }:
+{
+  # instance.nix is generated on the VM by scripts/deploy-service.
+  # It is intentionally not committed.
+  networking.hostName = lib.mkForce "example-service";
+  networking.firewall.allowedTCPPorts = [ 22 80 ];
+}
