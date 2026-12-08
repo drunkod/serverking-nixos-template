@@ -26,6 +26,8 @@
   services.cloud-init = {
     enable = true;
     network.enable = false;
+    # Keep the existing host keys on the guest root disk.
+    settings.ssh_deletekeys = false;
   };
 
   networking.hostName = lib.mkDefault "nixos";

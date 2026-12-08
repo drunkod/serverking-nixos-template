@@ -103,6 +103,7 @@ else
 #cloud-config
 hostname: $VM_NAME
 manage_etc_hosts: true
+ssh_deletekeys: false
 EOF
 fi
 

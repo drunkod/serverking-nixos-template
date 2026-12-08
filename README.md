@@ -307,6 +307,24 @@ Only after a successful switch does it update:
 
 The VM keeps the five newest deployment snapshots.
 
+### SSH host identity
+
+Each VM generates its own SSH host keys at first boot and keeps them under
+`/etc/ssh` on its persistent root disk. The NixOS configuration and default
+provisioning cloud-config both set `ssh_deletekeys: false`, so cloud-init
+preserves existing keys if its SSH module runs again. Do not copy private host
+keys into the golden image. A custom `CLOUD_INIT_FILE` should also set
+`ssh_deletekeys: false` and must not supply replacement `ssh_keys` or
+remove the existing files.
+
+Replacing the root disk does not preserve the old identity. If SSH reports a
+changed fingerprint, verify it through a trusted channel rather than clearing
+`known_hosts`.
+
+For a fresh VM, pin the first verified host key, deploy a service, and reboot.
+After each step, reconnect with `StrictHostKeyChecking=yes` and confirm the
+same Ed25519 fingerprint.
+
 ## Application secrets
 
 Do not put plaintext service secrets in `service.nix` or Git.
