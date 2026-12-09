@@ -225,6 +225,14 @@ The provisioning script therefore uses `DISK_SOURCE_MODE=auto`:
   exact qcow2 URL;
 - otherwise it falls back to `source.disk.name` cloning.
 
+With `WaitForFirstConsumer`, provisioning creates or validates the root
+`VMDisk`, then creates or validates the `VMInstance` that references it
+**before waiting for either resource to become Ready**. If an import is slow
+or a run is interrupted, rerun with the same name and settings. The script
+reuses matching resources and reports mismatches or API errors without
+overwriting or deleting them. To test this sequence without cloud resources,
+run `python3 -m unittest discover -s tests -v`.
+
 The guest uses `boot.growPartition = true` and ext4 `autoResize`, so the
 10 GiB image automatically grows to a 20/50/100 GiB root disk.
 
