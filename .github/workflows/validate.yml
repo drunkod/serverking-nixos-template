@@ -23,6 +23,15 @@ jobs:
           nix eval --raw .#nixosConfigurations.server.config.system.build.toplevel.drvPath
           nix eval --raw .#packages.x86_64-linux.serverking-image.drvPath
 
+      - name: Check that the image and runtime preserve SSH host keys
+        run: |
+          for configuration in server serverking-image; do
+            test "$(nix eval --json ".#nixosConfigurations.${configuration}.config.services.cloud-init.settings.ssh_deletekeys")" = false
+          done
+
+      - name: Test provisioning against a fake Kubernetes API
+        run: python3 -m unittest discover -s tests -v
+
       - name: Shell and workflow lint
         run: |
           nix shell nixpkgs#shellcheck nixpkgs#actionlint --command sh -c '

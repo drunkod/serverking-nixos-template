@@ -225,6 +225,14 @@ The provisioning script therefore uses `DISK_SOURCE_MODE=auto`:
   exact qcow2 URL;
 - otherwise it falls back to `source.disk.name` cloning.
 
+With `WaitForFirstConsumer`, provisioning creates or validates the root
+`VMDisk`, then creates or validates the `VMInstance` that references it
+**before waiting for either resource to become Ready**. If an import is slow
+or a run is interrupted, rerun with the same name and settings. The script
+reuses matching resources and reports mismatches or API errors without
+overwriting or deleting them. To test this sequence without cloud resources,
+run `python3 -m unittest discover -s tests -v`.
+
 The guest uses `boot.growPartition = true` and ext4 `autoResize`, so the
 10 GiB image automatically grows to a 20/50/100 GiB root disk.
 
@@ -306,6 +314,24 @@ Only after a successful switch does it update:
 ```
 
 The VM keeps the five newest deployment snapshots.
+
+### SSH host identity
+
+Each VM generates its own SSH host keys at first boot and keeps them under
+`/etc/ssh` on its persistent root disk. The NixOS configuration and default
+provisioning cloud-config both set `ssh_deletekeys: false`, so cloud-init
+preserves existing keys if its SSH module runs again. Do not copy private host
+keys into the golden image. A custom `CLOUD_INIT_FILE` should also set
+`ssh_deletekeys: false` and must not supply replacement `ssh_keys` or
+remove the existing files.
+
+Replacing the root disk does not preserve the old identity. If SSH reports a
+changed fingerprint, verify it through a trusted channel rather than clearing
+`known_hosts`.
+
+For a fresh VM, pin the first verified host key, deploy a service, and reboot.
+After each step, reconnect with `StrictHostKeyChecking=yes` and confirm the
+same Ed25519 fingerprint.
 
 ## Application secrets
 

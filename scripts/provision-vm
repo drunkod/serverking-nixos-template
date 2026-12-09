@@ -93,8 +93,9 @@ fi
 
 echo "Disk source mode: $EFFECTIVE_DISK_SOURCE"
 
-CLOUD_INIT_TMP="$(mktemp)"
-trap 'rm -f "$CLOUD_INIT_TMP"' EXIT
+WORK_DIR="$(mktemp -d)"
+trap 'rm -f "$WORK_DIR/cloud-init" "$WORK_DIR/disk.json" "$WORK_DIR/vm.json"; rmdir "$WORK_DIR"' EXIT
+CLOUD_INIT_TMP="$WORK_DIR/cloud-init"
 
 if [[ -n "${CLOUD_INIT_FILE:-}" ]]; then
   cp "$CLOUD_INIT_FILE" "$CLOUD_INIT_TMP"
@@ -103,13 +104,14 @@ else
 #cloud-config
 hostname: $VM_NAME
 manage_etc_hosts: true
+ssh_deletekeys: false
 EOF
 fi
 
-if kubectl get "vmdisk.apps.cozystack.io/$ROOT_DISK" -n "$NAMESPACE" >/dev/null 2>&1; then
+EXISTING_DISK_JSON="$WORK_DIR/disk.json"
+kubectl get "vmdisk.apps.cozystack.io/$ROOT_DISK" -n "$NAMESPACE" --ignore-not-found -o json > "$EXISTING_DISK_JSON"
+if [[ -s "$EXISTING_DISK_JSON" ]]; then
   export ROOT_DISK DISK_SIZE STORAGE_CLASS EFFECTIVE_DISK_SOURCE BASE_DISK BASE_IMAGE_URL NAMESPACE
-  EXISTING_DISK_JSON="$(mktemp)"
-  kubectl get "vmdisk.apps.cozystack.io/$ROOT_DISK" -n "$NAMESPACE" -o json > "$EXISTING_DISK_JSON"
   python3 - "$EXISTING_DISK_JSON" <<'PY'
 import json
 import os
@@ -174,13 +176,10 @@ json.dump(
 PY
 fi
 
-echo "Waiting for VMDisk/$ROOT_DISK..."
-kubectl wait --for=condition=Ready   "vmdisk.apps.cozystack.io/$ROOT_DISK"   -n "$NAMESPACE"   --timeout="$WAIT_TIMEOUT"
-
-if kubectl get "vminstance.apps.cozystack.io/$VM_NAME" -n "$NAMESPACE" >/dev/null 2>&1; then
+EXISTING_VM_JSON="$WORK_DIR/vm.json"
+kubectl get "vminstance.apps.cozystack.io/$VM_NAME" -n "$NAMESPACE" --ignore-not-found -o json > "$EXISTING_VM_JSON"
+if [[ -s "$EXISTING_VM_JSON" ]]; then
   export VM_NAME ROOT_DISK INSTANCE_TYPE EXTERNAL_PORTS NAMESPACE
-  EXISTING_VM_JSON="$(mktemp)"
-  kubectl get "vminstance.apps.cozystack.io/$VM_NAME" -n "$NAMESPACE" -o json > "$EXISTING_VM_JSON"
   python3 - "$EXISTING_VM_JSON" <<'PY'
 import json
 import os
@@ -272,6 +271,11 @@ json.dump(
 )
 PY
 fi
+
+# A WaitForFirstConsumer volume may require the VM reference to bind.
+# Do not wait for either resource until both objects exist.
+echo "Waiting for VMDisk/$ROOT_DISK..."
+kubectl wait --for=condition=Ready   "vmdisk.apps.cozystack.io/$ROOT_DISK"   -n "$NAMESPACE"   --timeout="$WAIT_TIMEOUT"
 
 echo "Waiting for VMInstance/$VM_NAME..."
 kubectl wait --for=condition=Ready   "vminstance.apps.cozystack.io/$VM_NAME"   -n "$NAMESPACE"   --timeout="$WAIT_TIMEOUT"
